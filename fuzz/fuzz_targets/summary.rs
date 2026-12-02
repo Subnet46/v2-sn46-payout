@@ -122,7 +122,7 @@ fn model_lines(shapes: &[ModelShape]) -> Vec<ModelLine> {
             completion: shape.completion.into(),
             reasoning: 0,
         };
-        let priced = card.payout().priced(Tokens::new(counts).unwrap()).units().get();
+        let priced = card.owed_ceiling(Tokens::new(counts).unwrap()).units().get();
         let amount = (u128::from(priced) * u128::from(shape.share) / 255) as u64;
         lines.entry(card.version().get()).or_insert(ModelLine {
             model: Model::DeepSeekV41Flash,
