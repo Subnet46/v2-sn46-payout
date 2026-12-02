@@ -1,4 +1,4 @@
-//! DRAFT: from what miners are owed to a weight row, and back to their balances. Pure functions
+//! From what miners are owed to a weight row, and back to their balances. Pure functions
 //! over the `sn46-types` vocabulary: no I/O, no clock, no floats.
 //!
 //! The rules (experiments B and C, campaign `v2-prototype-20261126`, and the corner cases in

@@ -3,7 +3,7 @@ name = "sn46-payout"
 edition.workspace = true
 version.workspace = true
 publish.workspace = true
-description = "DRAFT: what miners are owed -> a weight row, the carried balance and the epoch summary. Pure."
+description = "What miners are owed -> a weight row, the carried balance and the epoch summary. Pure."
 
 [lints]
 workspace = true
