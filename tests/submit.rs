@@ -15,7 +15,12 @@ fn a_row_goes_out_only_without_the_submitter_in_it_and_with_the_owners_burn_uid(
     // Validator at UID 7, miners 1 and 2, the owner at UID 0 (the burn UID).
     let graph = metagraph(&[1, 2, 7]);
     for mode in MODES {
-        let ctx = SubmitContext { submitter: uid(7), mode, metagraph: &graph };
+        let ctx = SubmitContext {
+            submitter: uid(7),
+            submitter_is_owner_hotkey: false,
+            mode,
+            metagraph: &graph,
+        };
         let row = build(mode, pool_of(1_000), 0, &[(1, 300), (2, 100)]).row;
         assert_eq!(check_before_submit(&row, &ctx), Ok(()));
         assert_eq!(check_before_submit(&WeightRow::all_burn(mode, uid(0)), &ctx), Ok(()));
@@ -23,15 +28,54 @@ fn a_row_goes_out_only_without_the_submitter_in_it_and_with_the_owners_burn_uid(
         let paying = build(mode, pool_of(1_000), 0, &[(1, 300), (7, 100)]).row;
         assert_eq!(check_before_submit(&paying, &ctx), Err(SubmitRefusal::PaysSubmitter));
         // The submitter as the burn UID: the burn entry would vanish, the miners share everything.
-        let ours = SubmitContext { submitter: uid(0), mode, metagraph: &graph };
+        let ours = SubmitContext {
+            submitter: uid(0),
+            submitter_is_owner_hotkey: false,
+            mode,
+            metagraph: &graph,
+        };
         assert_eq!(check_before_submit(&row, &ours), Err(SubmitRefusal::BurnUidIsSubmitter));
         // A burn UID the owner does not hold pays whoever holds it, even in the all-burn row.
         let stranger = WeightRow::all_burn(mode, uid(2));
         assert_eq!(check_before_submit(&stranger, &ctx), Err(SubmitRefusal::BurnUidNotOwner));
         // A row built for the other mode.
         let other = if mode == Yuma { Null } else { Yuma };
-        let wrong = SubmitContext { submitter: uid(7), mode: other, metagraph: &graph };
+        let wrong = SubmitContext {
+            submitter: uid(7),
+            submitter_is_owner_hotkey: false,
+            mode: other,
+            metagraph: &graph,
+        };
         assert_eq!(check_before_submit(&row, &wrong), Err(SubmitRefusal::Mode));
+    }
+}
+
+#[test]
+fn the_owner_hotkey_burns_on_its_own_uid_and_still_never_pays_itself() {
+    // SN46 on 2 Dec: the validator hotkey is the subnet owner hotkey, at the owner's only UID
+    // (here 0), so the burn entry is on the submitter's own UID; the chain keeps and burns it.
+    let graph = metagraph(&[1, 2, 7]);
+    for mode in MODES {
+        let owner = SubmitContext {
+            submitter: uid(0),
+            submitter_is_owner_hotkey: true,
+            mode,
+            metagraph: &graph,
+        };
+        let row = build(mode, pool_of(1_000), 0, &[(1, 300), (2, 100)]).row;
+        assert_eq!(check_before_submit(&row, &owner), Ok(()));
+        assert_eq!(check_before_submit(&WeightRow::all_burn(mode, uid(0)), &owner), Ok(()));
+        // Still: a payee on the submitter, and a burn UID the owner's coldkey does not hold.
+        let at_7 = SubmitContext {
+            submitter: uid(7),
+            submitter_is_owner_hotkey: true,
+            mode,
+            metagraph: &graph,
+        };
+        let paying = build(mode, pool_of(1_000), 0, &[(1, 300), (7, 100)]).row;
+        assert_eq!(check_before_submit(&paying, &at_7), Err(SubmitRefusal::PaysSubmitter));
+        let stranger = WeightRow::all_burn(mode, uid(7));
+        assert_eq!(check_before_submit(&stranger, &at_7), Err(SubmitRefusal::BurnUidNotOwner));
     }
 }
 
