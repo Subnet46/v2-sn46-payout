@@ -60,3 +60,10 @@ path = "fuzz_targets/chain.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "credit"
+path = "fuzz_targets/credit.rs"
+test = false
+doc = false
+bench = false

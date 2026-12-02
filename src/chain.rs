@@ -5,7 +5,8 @@
 //!   (`[10, 54, 27, 9]` was stored as `[12136, 65535, 32768, 10923]`). Null stores it raw.
 //! - Either way a miner is paid `pool x W / sum(W)` over the stored row. Observed credits were
 //!   within 7 rao of that figure, so this model is exact to the weight and approximate to a few
-//!   rao: settlement uses what the chain credited, never this prediction.
+//!   rao. What a row paid is settled with `credit::row_shares`, the chain's exact split, not with
+//!   this model.
 //! - A row whose stored weights are all zero is not paid by weight at all (Yuma pays stakers, Null
 //!   pays every UID equally). Here that is `None`.
 
