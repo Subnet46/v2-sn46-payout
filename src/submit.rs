@@ -4,11 +4,15 @@
 //! margin, payees and pool unchanged, reveal, staleness) need chain reads and live in the signer.
 //! What is decided by the row and the metagraph alone is here:
 //!
-//! - **The burn UID is not the submitter's own UID.** The chain drops a validator's weight on
-//!   itself, so the burn entry would vanish and the miners would share the whole pool (the row test
-//!   `a_burn_entry_the_chain_drops_hands_the_whole_pool_to_the_miners`).
+//! - **The burn UID is the submitter's own UID only for the subnet owner hotkey.** The chain drops
+//!   a validator's weight on itself, so the burn entry would vanish and the miners would share the
+//!   whole pool (the row test `a_burn_entry_the_chain_drops_hands_the_whole_pool_to_the_miners`).
+//!   The one exception is `SubnetOwnerHotkey`: the chain keeps its self-weight and burns it
+//!   (experiment B, "owner hotkey as leader"; v1 burns with `Weights[46][238] = [(238, 65535)]`).
+//!   On SN46 the validator hotkey is the owner hotkey and the owner's only UID, so its burn entry
+//!   must be on itself (2 Dec, `campaigns/mainnet-switch-20261202/chain-prestate.txt`).
 //! - **No payee is the submitter.** Same reason, the other way round: its weight is dropped and
-//!   every other share grows.
+//!   every other share grows. The burn entry is not a payee.
 //! - **The burn UID is held by the owner's coldkey** (overnight review V1), even for the all-burn
 //!   row.
 //! - **What landed is what was sent.** Read back from `Weights[netuid, validator]` after the row
@@ -26,7 +30,7 @@ use crate::summary::Metagraph;
 pub enum SubmitRefusal {
     #[error("the row was built for another consensus mode")]
     Mode,
-    #[error("the burn UID is the submitter's own UID")]
+    #[error("the burn UID is the submitter's own UID, and the submitter is not the owner hotkey")]
     BurnUidIsSubmitter,
     #[error("the row pays the submitter")]
     PaysSubmitter,
@@ -39,6 +43,9 @@ pub enum SubmitRefusal {
 pub struct SubmitContext<'a> {
     /// The UID our validator hotkey holds now.
     pub submitter: Uid,
+    /// Our validator hotkey is the subnet's `SubnetOwnerHotkey` now: the chain keeps (and burns)
+    /// its weight on its own UID.
+    pub submitter_is_owner_hotkey: bool,
     /// The mode the chain is in now.
     pub mode: ConsensusMode,
     pub metagraph: &'a Metagraph,
@@ -54,17 +61,18 @@ pub fn check_before_submit(
         return Err(SubmitRefusal::Mode);
     }
     let burn_uid = row.burn().0;
-    if burn_uid == context.submitter {
+    if burn_uid == context.submitter && !context.submitter_is_owner_hotkey {
         return Err(SubmitRefusal::BurnUidIsSubmitter);
     }
-    if row.weight_of(context.submitter) > 0 {
+    // A payee entry, never the burn entry: `WeightRow` keeps the burn UID out of its payees.
+    if row.entries().iter().any(|(uid, weight)| *uid == context.submitter && *weight > 0) {
         return Err(SubmitRefusal::PaysSubmitter);
     }
     if !context.metagraph.owner_holds(burn_uid) {
         return Err(SubmitRefusal::BurnUidNotOwner);
     }
     debug_assert!(row.entries().iter().all(|(uid, _)| *uid != context.submitter));
-    debug_assert_ne!(burn_uid, context.submitter);
+    debug_assert!(burn_uid != context.submitter || context.submitter_is_owner_hotkey);
     Ok(())
 }
 
