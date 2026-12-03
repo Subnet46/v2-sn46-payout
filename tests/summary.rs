@@ -802,3 +802,44 @@ fn a_cost_plus_line_is_capped_by_the_dearest_cost_plus_the_largest_bonus() {
     let over = build_summary(&ctx, with(ceiling + 1)).map(|_| ());
     assert_eq!(over, Err(SummaryError::OwedAboveRate { line: 0 }), "refused when built");
 }
+
+/// A reference card (ADR 0027): a line is owed at most its tokens with no cache at the rate plus
+/// the largest bonus, and never above 95% of what its tokens are priced to customers.
+#[test]
+fn a_reference_line_is_capped_by_the_rate_with_the_largest_bonus_and_by_the_price() {
+    use sn46_types::ids::{Model, Provider};
+    use sn46_types::units::{PerToken, Rate, Side};
+    fn rate<S: Side>(prompt: u64, cached: u64, completion: u64) -> Rate<S> {
+        Rate::new(PerToken { prompt, cached, completion }).unwrap()
+    }
+    let costs = [(Provider::DeepInfra, rate(1_400, 40, 4_200))];
+    let price = rate(3_000, 54, 12_000);
+    let card = RateCard::reference(
+        RateVersion::new(3),
+        Model::DeepSeekV41Flash,
+        price,
+        rate(1_500, 45, 7_100),
+        &costs,
+    );
+    let mut rates = rate_cards();
+    rates.push(card.unwrap());
+    let graph = metagraph(&[1]);
+    let ctx = context(1, Yuma, pool_of(500_000_000), &graph, &rates);
+    let with = |t, amount: u64| {
+        let line = ModelLine { rate: RateVersion::new(3), tokens: t, ..model_line(amount) };
+        vec![MinerInput { models: vec![line], ..miner(1, 0, 0) }]
+    };
+    // (1_000 x 1_500 + 50 x 7_100) x 1.2, below 95% of the price of these tokens.
+    let t = tokens(1_000, 400, 50);
+    let ceiling = (1_000 * 1_500 + 50 * 7_100) * 12 / 10;
+    assert!(ceiling < price.priced(t).units().get() * 95 / 100);
+    assert!(build_summary(&ctx, with(t, ceiling)).is_ok());
+    let over = build_summary(&ctx, with(t, ceiling + 1)).map(|_| ());
+    assert_eq!(over, Err(SummaryError::OwedAboveRate { line: 0 }));
+    // All cached at the provider: the price cap binds below the rate's ceiling.
+    let cached = tokens(1_000, 1_000, 0);
+    let cap = price.priced(cached).units().get() * 95 / 100;
+    assert!(build_summary(&ctx, with(cached, cap)).is_ok());
+    let over = build_summary(&ctx, with(cached, cap + 1)).map(|_| ());
+    assert_eq!(over, Err(SummaryError::OwedAboveRate { line: 0 }));
+}
