@@ -238,3 +238,26 @@ pub fn mul_div_floor(a: u64, b: u128, d: u128) -> Option<u128> {
     }
     (big(a) * BigUint::from(b) / BigUint::from(d)).to_u128()
 }
+
+/// The chain's split of a stored row (`apportion_units`), the slow way: one weight per UID (the
+/// last entry wins), zeros dropped, by UID ascending; entry `i` gets
+/// `floor(P_i x pool / S) - floor(P_(i-1) x pool / S)` in big integers.
+pub fn row_shares(pool: u64, row: &[(u16, u16)]) -> Vec<(u16, u64)> {
+    let mut weights: BTreeMap<u16, u16> = BTreeMap::new();
+    for (uid, weight) in row {
+        weights.insert(*uid, *weight);
+    }
+    let sum: BigUint = weights.values().map(|w| BigUint::from(*w)).sum();
+    if sum.is_zero() {
+        return Vec::new();
+    }
+    let floor_at = |prefix: &BigUint| (prefix * BigUint::from(pool)) / &sum;
+    let mut prefix = BigUint::zero();
+    let mut out = Vec::new();
+    for (uid, weight) in weights.into_iter().filter(|(_, w)| *w > 0) {
+        let before = floor_at(&prefix);
+        prefix += BigUint::from(weight);
+        out.push((uid, (floor_at(&prefix) - before).to_u64().unwrap()));
+    }
+    out
+}

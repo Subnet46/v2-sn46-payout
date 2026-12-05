@@ -122,7 +122,7 @@ fn model_lines(shapes: &[ModelShape]) -> Vec<ModelLine> {
             completion: shape.completion.into(),
             reasoning: 0,
         };
-        let priced = card.payout().priced(Tokens::new(counts).unwrap()).units().get();
+        let priced = card.owed_ceiling(Tokens::new(counts).unwrap()).units().get();
         let amount = (u128::from(priced) * u128::from(shape.share) / 255) as u64;
         lines.entry(card.version().get()).or_insert(ModelLine {
             model: Model::DeepSeekV41Flash,
@@ -449,12 +449,24 @@ fuzz_target!(|input: Input| {
         .map(Uid::new)
         .find(|u| *u != built.row.burn().0 && built.row.weight_of(*u) == 0)
         .expect("a row names at most 4,097 UIDs");
-    let from = |submitter| SubmitContext { submitter, mode, metagraph: &graph };
+    let from = |submitter| SubmitContext {
+        submitter,
+        submitter_is_owner_hotkey: false,
+        mode,
+        metagraph: &graph,
+    };
     assert_eq!(check_before_submit(&built.row, &from(outsider)), Ok(()));
     if let Some((paid, _)) = built.row.entries().first() {
         let refused = check_before_submit(&built.row, &from(*paid));
         assert_eq!(refused, Err(SubmitRefusal::PaysSubmitter));
     }
+    // From the burn UID itself: refused, unless the submitter is the subnet owner hotkey, whose
+    // self-weight the chain keeps and burns.
+    let burn = built.row.burn().0;
+    let refused = check_before_submit(&built.row, &from(burn));
+    assert_eq!(refused, Err(SubmitRefusal::BurnUidIsSubmitter));
+    let owner = SubmitContext { submitter_is_owner_hotkey: true, ..from(burn) };
+    assert_eq!(check_before_submit(&built.row, &owner), Ok(()));
 
     // The row against the reference, with who is payable decided by a simpler rule: the hotkey
     // holds a UID, is not the owner's, and the UID is not the burn's.

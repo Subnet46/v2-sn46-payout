@@ -213,10 +213,8 @@ fn a_summary_larger_than_its_canonical_limit_is_refused() {
     let uids: Vec<u16> = (1..=4_095).collect();
     let graph = metagraph(&uids);
     let base = rate_cards()[0];
-    let rates: Vec<RateCard> = (1..=64u32)
-        .map(|v| RateCard::new(RateVersion::new(v), base.model(), *base.price(), *base.payout()))
-        .collect::<Result<_, _>>()
-        .unwrap();
+    let rates: Vec<RateCard> =
+        (1..=64u32).map(|v| base.with_version(RateVersion::new(v))).collect();
     let miners: Vec<MinerInput> = uids
         .iter()
         .map(|n| MinerInput {
@@ -766,11 +764,82 @@ fn rate_cards_are_bounded_and_name_each_model_and_version_once() {
     let summary = built(Yuma, 500_000_000).summary;
     assert_eq!(audit(&summary, &ctx).map(|_| ()), Err(SummaryError::DuplicateRate));
     let many: Vec<RateCard> = (0..=sn46_payout::RATES_MAX as u32)
-        .map(|v| {
-            let card = rate_cards()[0];
-            RateCard::new(RateVersion::new(v), card.model(), *card.price(), *card.payout()).unwrap()
-        })
+        .map(|v| rate_cards()[0].with_version(RateVersion::new(v)))
         .collect();
     let ctx = context(1, Yuma, pool_of(500_000_000), &graph, &many);
     assert_eq!(build_summary(&ctx, inputs()), Err(SummaryError::TooManyRates));
+}
+
+/// Cost-plus (ADR 0003 addendum): a line on a cost-plus card may be owed up to its tokens at the
+/// dearest provider's cost plus the largest bonus, above the customer price; not one unit more.
+#[test]
+fn a_cost_plus_line_is_capped_by_the_dearest_cost_plus_the_largest_bonus() {
+    use sn46_types::ids::{Model, Provider};
+    use sn46_types::units::{PerToken, Rate, Side};
+    fn rate<S: Side>(prompt: u64, cached: u64, completion: u64) -> Rate<S> {
+        Rate::new(PerToken { prompt, cached, completion }).unwrap()
+    }
+    let costs = [
+        (Provider::DeepInfra, rate(1_400, 40, 4_200)),
+        (Provider::RedPill, rate(3_000, 60, 12_000)),
+    ];
+    let price = rate(3_000, 54, 12_000);
+    let card = RateCard::cost_plus(RateVersion::new(3), Model::DeepSeekV41Flash, price, &costs);
+    let mut rates = rate_cards();
+    rates.push(card.unwrap());
+    let t = tokens(1_000, 400, 50);
+    // (600 x 3_000 + 400 x 60 + 50 x 12_000) x 1.2: RedPill at the fastest step.
+    let ceiling = (600 * 3_000 + 400 * 60 + 50 * 12_000) * 12 / 10;
+    assert!(ceiling > price.priced(t).units().get(), "above what the customer pays");
+    let graph = metagraph(&[1]);
+    let ctx = context(1, Yuma, pool_of(500_000_000), &graph, &rates);
+    let with = |amount: u64| {
+        let line = ModelLine { rate: RateVersion::new(3), tokens: t, ..model_line(amount) };
+        vec![MinerInput { models: vec![line], ..miner(1, 0, 0) }]
+    };
+    let summary = build_summary(&ctx, with(ceiling)).unwrap().summary;
+    assert_eq!(audit(&summary, &ctx).map(|_| ()), Ok(()));
+    let over = build_summary(&ctx, with(ceiling + 1)).map(|_| ());
+    assert_eq!(over, Err(SummaryError::OwedAboveRate { line: 0 }), "refused when built");
+}
+
+/// A reference card (ADR 0027): a line is owed at most its tokens with no cache at the rate plus
+/// the largest bonus, and never above 95% of what its tokens are priced to customers.
+#[test]
+fn a_reference_line_is_capped_by_the_rate_with_the_largest_bonus_and_by_the_price() {
+    use sn46_types::ids::{Model, Provider};
+    use sn46_types::units::{PerToken, Rate, Side};
+    fn rate<S: Side>(prompt: u64, cached: u64, completion: u64) -> Rate<S> {
+        Rate::new(PerToken { prompt, cached, completion }).unwrap()
+    }
+    let costs = [(Provider::DeepInfra, rate(1_400, 40, 4_200))];
+    let price = rate(3_000, 54, 12_000);
+    let card = RateCard::reference(
+        RateVersion::new(3),
+        Model::DeepSeekV41Flash,
+        price,
+        rate(1_500, 45, 7_100),
+        &costs,
+    );
+    let mut rates = rate_cards();
+    rates.push(card.unwrap());
+    let graph = metagraph(&[1]);
+    let ctx = context(1, Yuma, pool_of(500_000_000), &graph, &rates);
+    let with = |t, amount: u64| {
+        let line = ModelLine { rate: RateVersion::new(3), tokens: t, ..model_line(amount) };
+        vec![MinerInput { models: vec![line], ..miner(1, 0, 0) }]
+    };
+    // (1_000 x 1_500 + 50 x 7_100) x 1.2, below 95% of the price of these tokens.
+    let t = tokens(1_000, 400, 50);
+    let ceiling = (1_000 * 1_500 + 50 * 7_100) * 12 / 10;
+    assert!(ceiling < price.priced(t).units().get() * 95 / 100);
+    assert!(build_summary(&ctx, with(t, ceiling)).is_ok());
+    let over = build_summary(&ctx, with(t, ceiling + 1)).map(|_| ());
+    assert_eq!(over, Err(SummaryError::OwedAboveRate { line: 0 }));
+    // All cached at the provider: the price cap binds below the rate's ceiling.
+    let cached = tokens(1_000, 1_000, 0);
+    let cap = price.priced(cached).units().get() * 95 / 100;
+    assert!(build_summary(&ctx, with(cached, cap)).is_ok());
+    let over = build_summary(&ctx, with(cached, cap + 1)).map(|_| ());
+    assert_eq!(over, Err(SummaryError::OwedAboveRate { line: 0 }));
 }

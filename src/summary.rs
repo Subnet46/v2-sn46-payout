@@ -4,7 +4,8 @@
 //! `audit` trusts nothing in the summary. It recomputes every sum, the standing of every line
 //! from the metagraph, and the row, and compares. What it cannot check is said in
 //! `corner-cases-payout.md`: that the requests happened, and the token counts within the bound
-//! `owed <= payout rate x tokens`.
+//! `owed <= the card's ceiling x tokens` (`RateCard::owed_ceiling`: the posted rate, or the dearest
+//! provider cost plus the largest bonus).
 //!
 //! A summary has one accepted spelling: lines ascend by (UID, hotkey), model lines by (model,
 //! rate version), there are no lines about nothing. So two honest builders produce the same
@@ -195,7 +196,7 @@ pub enum SummaryError {
     NoRequests { line: usize },
     #[error("line {line}: no such rate card")]
     UnknownRate { line: usize },
-    #[error("line {line}: owed more than the payout rate times the tokens")]
+    #[error("line {line}: owed more than the rate card's ceiling for the tokens")]
     OwedAboveRate { line: usize },
     #[error("line {line}: owed is not the sum of its model lines")]
     OwedSum { line: usize },
@@ -553,7 +554,7 @@ fn check_models(index: usize, line: &MinerLine, rates: &[RateCard]) -> Result<Ow
         let found = rates.binary_search_by_key(&(model.model, model.rate), rate_key);
         let card = found.ok().and_then(|at| rates.get(at));
         let card = card.ok_or(SummaryError::UnknownRate { line: index })?;
-        if model.owed > card.payout().priced(tokens) {
+        if model.owed > card.owed_ceiling(tokens) {
             return Err(SummaryError::OwedAboveRate { line: index });
         }
         sum = sum.checked_add(model.owed).ok_or(SummaryError::OwedSum { line: index })?;

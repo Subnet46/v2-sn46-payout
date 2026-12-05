@@ -1,4 +1,4 @@
-//! DRAFT: from what miners are owed to a weight row, and back to their balances. Pure functions
+//! From what miners are owed to a weight row, and back to their balances. Pure functions
 //! over the `sn46-types` vocabulary: no I/O, no clock, no floats.
 //!
 //! The rules (experiments B and C, campaign `v2-prototype-20261126`, and the corner cases in
@@ -17,10 +17,14 @@
 //! - **A balance never goes negative.** What the chain credits above a claim is the miner's to keep
 //!   and is reported, not carried as a debt (decision: refunds are on us, no clawback).
 //!
-//! Reading order: [`row`], [`chain`], [`carry`], [`summary`], [`submit`].
+//! - **Credited is what the row paid.** The chain's own split of the stored row that paid, never
+//!   the change of a hotkey's stake, which also holds stake dividends ([`credit`]).
+//!
+//! Reading order: [`row`], [`chain`], [`credit`], [`carry`], [`summary`], [`submit`].
 
 pub mod carry;
 pub mod chain;
+pub mod credit;
 pub mod row;
 pub mod submit;
 pub mod summary;
