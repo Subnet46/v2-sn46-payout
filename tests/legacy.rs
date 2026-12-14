@@ -27,6 +27,13 @@ const FIRST: &[u8] = include_bytes!("fixtures/legacy-summary-1.json");
 const SECOND: &[u8] = include_bytes!("fixtures/legacy-summary-2.json");
 /// `sha256sum tests/fixtures/legacy-summary-1.json`: what the second summary names as `previous`.
 const FIRST_HASH: &str = "7210b1ebfb2d3a54c7bd01473b4a691c5f19f1fe70eac525e1a56cfad08658f1";
+/// The first summary with a work hash, following the second legacy one: written by the code that
+/// introduced the field, and as fixed from then on as the two before it.
+const THIRD: &[u8] = include_bytes!("fixtures/work-summary-3.json");
+/// `sha256sum tests/fixtures/legacy-summary-2.json`: what the third names as `previous`.
+const SECOND_HASH: &str = "ce513cd49a6141b74a0ca3f25fb9791dfd3bdf464a80246199007b4260f5bf2b";
+/// Stands for the SHA-256 of the third epoch's recorded work set.
+const THIRD_WORK: [u8; 32] = [0x5a; 32];
 
 fn unhex(text: &str) -> [u8; 32] {
     let digit = |c: u8| (c as char).to_digit(16).unwrap() as u8;
@@ -145,4 +152,46 @@ fn a_legacy_summary_still_audits() {
     assert_eq!(stored.previous, unhex(FIRST_HASH));
     assert_eq!(audit(&stored, &ctx).map(|audited| audited.row), Ok(next.row));
     assert_eq!(audit_link(&LinkInputs { settlement: &settled, next: &stored }), Ok(()));
+}
+
+/// The third epoch: the first whose work set was recorded.
+fn third_context<'a>(graph: &'a Metagraph, rates: &'a [RateCard]) -> Context<'a> {
+    Context {
+        watermarks: Watermarks::new(97_310, 131_072).unwrap(),
+        work: Some(THIRD_WORK),
+        previous: unhex(SECOND_HASH),
+        ..common::context(3, Null, pool(), graph, rates)
+    }
+}
+
+#[test]
+fn a_new_summary_follows_a_legacy_one() {
+    let (graph, rates) = (graph(), rates());
+    let first = build_summary(&first_context(&graph, &rates), first_inputs()).unwrap();
+    let second_ctx = second_context(&graph, &rates);
+    let second = build_summary(&second_ctx, second_inputs(&first_settled(&first))).unwrap();
+    assert_eq!(second.summary.to_bytes(), SECOND, "the last legacy summary, as stored");
+    // The second epoch paid everyone its row's share.
+    let paid = realised(&second.row, pool().alpha_rao());
+    let per_miner = [1, 2, 3].map(|n| (hotkey(n), AlphaRao::new(paid.paid_to(uid(n))))).to_vec();
+    let credited = Credited::new(epoch(3), per_miner, AlphaRao::ZERO).unwrap();
+    let settled = settle_epoch(&second.summary, &second.standings, &credited, None).unwrap();
+    let left = |n| settled.balance_of(&hotkey(n)).units().get();
+    let inputs = || {
+        let (busy, owner) = (miner(1, left(1), 20_000_000), miner(7, left(7), 36_000));
+        vec![busy, miner(2, left(2), 0), miner(3, left(3), 0), owner]
+    };
+
+    let ctx = third_context(&graph, &rates);
+    let third = build_summary(&ctx, inputs()).unwrap();
+    assert_eq!(third.summary.to_bytes(), THIRD);
+    let stored = EpochSummary::parse(THIRD).expect("the stored bytes are a summary");
+    assert_eq!(stored, third.summary);
+    assert_eq!(stored.previous, unhex(SECOND_HASH), "it continues the legacy chain by hash");
+    assert_eq!(stored.work, Some(THIRD_WORK));
+    assert_eq!(audit(&stored, &ctx).map(|audited| audited.row), Ok(third.row));
+    assert_eq!(audit_link(&LinkInputs { settlement: &settled, next: &stored }), Ok(()));
+    // Spelled the old way it would be another document, and no summary of this epoch.
+    let old = build_summary(&Context { work: None, ..ctx }, inputs()).unwrap().summary;
+    assert!(old.to_bytes() != THIRD && audit(&old, &ctx).is_err());
 }

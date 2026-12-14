@@ -190,6 +190,8 @@ fn run_epoch(
         pay_epoch: epoch(round + 1),
         // Round r covers ledger rows (10 r, 10 r + 10]: each starts where the last ended.
         watermarks: Watermarks::new(round * 10, round * 10 + 10).unwrap(),
+        // The first two rounds as before work sets were recorded, the rest with one.
+        work: (round > 1).then_some([round as u8; 32]),
         top_ups: &books.top_ups,
         mode,
         previous: [round as u8; 32],

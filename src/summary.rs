@@ -116,6 +116,11 @@ pub struct Context<'a> {
     pub mode: ConsensusMode,
     /// The ledger rows the epoch covers, as recorded at close.
     pub watermarks: Watermarks,
+    /// SHA-256 of the work set recorded for `watermarks`, which the builder and the auditor each
+    /// read and hashed themselves: the summary must carry exactly it. `None` for an epoch closed
+    /// before work sets were recorded (ADR 0026): its summary has no work hash and must not grow
+    /// one, or its signed bytes would change.
+    pub work: Option<[u8; 32]>,
     /// Cash paid against carried balances since the previous epoch; empty while top-ups are off.
     pub top_ups: &'a [TopUp],
     /// Digest of the previous summary's signed bytes; all zero for the first.
@@ -162,6 +167,8 @@ pub enum SummaryError {
     PayEpoch,
     #[error("not the watermarks the ledger recorded")]
     Watermarks,
+    #[error("not the work set recorded for these watermarks")]
+    Work,
     #[error("not the burn UID")]
     BurnUid,
     #[error("the burn UID is not held by the owner's coldkey")]
@@ -246,6 +253,7 @@ pub fn build_summary(
         mode: context.mode,
         previous: context.previous,
         watermarks: context.watermarks,
+        work: context.work,
         pool: context.pool,
         burn_uid: context.burn_uid,
         burn_weight: 0,
@@ -446,6 +454,11 @@ fn check_header(summary: &EpochSummary, context: &Context<'_>) -> Result<(), Sum
     }
     if summary.watermarks != context.watermarks {
         return Err(SummaryError::Watermarks);
+    }
+    // Both ways: a summary over other work, one that names no work where a set is recorded, and
+    // one that names work where none was.
+    if summary.work != context.work {
+        return Err(SummaryError::Work);
     }
     if summary.burn_uid != context.burn_uid {
         return Err(SummaryError::BurnUid);

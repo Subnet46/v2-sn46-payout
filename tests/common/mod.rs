@@ -179,6 +179,8 @@ pub fn context<'a>(
         pay_epoch: epoch(n + 1),
         mode,
         watermarks: Watermarks::new(0, 0).unwrap(),
+        // As before work sets were recorded; a test of the work hash names one.
+        work: None,
         top_ups: &[],
         previous: [0; 32],
         pool,

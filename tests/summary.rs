@@ -269,6 +269,7 @@ fn the_audit_refuses_a_wrong_header() {
     refused(|s| s.claim_epoch = epoch(2), SummaryError::Epoch);
     refused(|s| s.pay_epoch = epoch(5), SummaryError::PayEpoch);
     refused(|s| s.watermarks = Watermarks::new(0, 1).unwrap(), SummaryError::Watermarks);
+    refused(|s| s.work = Some([0; 32]), SummaryError::Work);
     refused(|s| s.burn_uid = uid(9), SummaryError::BurnUid);
     refused(|s| s.top_ups.push(TopUp { hotkey: hotkey(1), amount: owed(1) }), SummaryError::TopUps);
     refused(|s| s.miners[0].standing = Standing::Deregistered, SummaryError::Standing { line: 0 });
@@ -842,4 +843,26 @@ fn a_reference_line_is_capped_by_the_rate_with_the_largest_bonus_and_by_the_pric
     assert!(build_summary(&ctx, with(cached, cap)).is_ok());
     let over = build_summary(&ctx, with(cached, cap + 1)).map(|_| ());
     assert_eq!(over, Err(SummaryError::OwedAboveRate { line: 0 }));
+}
+
+#[test]
+fn the_audit_refuses_a_summary_over_other_work() {
+    // Validators closing one range read the same recorded work set and hash it themselves: a
+    // summary naming other work was built from other inputs (ADR 0026).
+    let (graph, rates) = (metagraph(&[1, 2, 3]), rate_cards());
+    for mode in MODES {
+        let before = context(1, mode, pool_of(500_000_000), &graph, &rates);
+        let ctx = Context { work: Some([8; 32]), ..before };
+        let built = build_summary(&ctx, inputs()).unwrap().summary;
+        assert_eq!(built.work, Some([8; 32]), "the builder takes it from the context");
+        assert!(audit(&built, &ctx).is_ok());
+        let other = EpochSummary { work: Some([9; 32]), ..built.clone() };
+        assert_eq!(audit(&other, &ctx).map(|_| ()), Err(SummaryError::Work));
+        // The spelling from before work sets cannot be used to dodge the check...
+        let none = EpochSummary { work: None, ..built.clone() };
+        assert_eq!(audit(&none, &ctx).map(|_| ()), Err(SummaryError::Work));
+        assert!(audit(&none, &before).is_ok(), "though it is that epoch's summary otherwise");
+        // ...and a summary of an epoch with no recorded work set cannot claim one.
+        assert_eq!(audit(&built, &before).map(|_| ()), Err(SummaryError::Work));
+    }
 }

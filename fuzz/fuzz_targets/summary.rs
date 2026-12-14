@@ -95,6 +95,8 @@ enum Mutation {
     SwapLines(u8),
     Line(u8, LineChange),
     Model(u8, u8, ModelChange),
+    /// Another work hash, or with no bits the other spelling: one given or taken away.
+    Work(u8, u8),
 }
 
 #[derive(Arbitrary, Debug)]
@@ -286,6 +288,16 @@ fn mutate(summary: &mut EpochSummary, mutation: Mutation) -> Option<Kind> {
             }
         }
         Mutation::Previous(at, bits) => summary.previous[usize::from(at % 32)] ^= bits,
+        Mutation::Work(at, bits) => {
+            summary.work = match summary.work {
+                Some(mut work) if bits != 0 => {
+                    work[usize::from(at % 32)] ^= bits;
+                    Some(work)
+                }
+                Some(_) => None,
+                None => Some([at; 32]),
+            }
+        }
         Mutation::PoolAlpha(alpha_rao) => {
             let units_per_alpha = summary.pool.units_per_alpha();
             summary.pool = Pool::new(PoolInputs { alpha_rao, units_per_alpha });
@@ -411,6 +423,8 @@ fuzz_target!(|input: Input| {
     let ctx = Context {
         pay_epoch: epoch(2),
         watermarks: Watermarks::new(0, 0).unwrap(),
+        // Both spellings: with a work hash, and as before work sets were recorded.
+        work: (input.hint % 2 == 0).then_some([3; 32]),
         top_ups: &[],
         epoch: epoch(1),
         mode: if input.yuma { ConsensusMode::Yuma } else { ConsensusMode::Null },
