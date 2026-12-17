@@ -10,8 +10,9 @@ use common::{
 use sn46_payout::carry::CarryError;
 use sn46_payout::chain::realised;
 use sn46_payout::summary::{
-    BuiltEpoch, Context, LinkError, LinkInputs, Metagraph, MetagraphError, MinerInput, Payee,
-    SettleError, Standing, SummaryError, audit, audit_link, build_summary, burn_row, settle_epoch,
+    BuiltEpoch, Context, IdleBefore, IdleError, LinkError, LinkInputs, Metagraph, MetagraphError,
+    MinerInput, Payee, SettleError, SettledLine, Standing, SummaryError, audit, audit_link,
+    build_summary, burn_row, settle_epoch,
 };
 use sn46_types::epoch::ConsensusMode::{Null, Yuma};
 use sn46_types::epoch::{
@@ -269,6 +270,7 @@ fn the_audit_refuses_a_wrong_header() {
     refused(|s| s.claim_epoch = epoch(2), SummaryError::Epoch);
     refused(|s| s.pay_epoch = epoch(5), SummaryError::PayEpoch);
     refused(|s| s.watermarks = Watermarks::new(0, 1).unwrap(), SummaryError::Watermarks);
+    refused(|s| s.work = Some([0; 32]), SummaryError::Work);
     refused(|s| s.burn_uid = uid(9), SummaryError::BurnUid);
     refused(|s| s.top_ups.push(TopUp { hotkey: hotkey(1), amount: owed(1) }), SummaryError::TopUps);
     refused(|s| s.miners[0].standing = Standing::Deregistered, SummaryError::Standing { line: 0 });
@@ -842,4 +844,67 @@ fn a_reference_line_is_capped_by_the_rate_with_the_largest_bonus_and_by_the_pric
     assert!(build_summary(&ctx, with(cached, cap)).is_ok());
     let over = build_summary(&ctx, with(cached, cap + 1)).map(|_| ());
     assert_eq!(over, Err(SummaryError::OwedAboveRate { line: 0 }));
+}
+
+#[test]
+fn the_audit_refuses_a_summary_over_other_work() {
+    // Validators closing one range read the same recorded work set and hash it themselves: a
+    // summary naming other work was built from other inputs (ADR 0026).
+    let (graph, rates) = (metagraph(&[1, 2, 3]), rate_cards());
+    for mode in MODES {
+        let before = context(1, mode, pool_of(500_000_000), &graph, &rates);
+        let ctx = Context { work: Some([8; 32]), ..before };
+        let built = build_summary(&ctx, inputs()).unwrap().summary;
+        assert_eq!(built.work, Some([8; 32]), "the builder takes it from the context");
+        assert!(audit(&built, &ctx).is_ok());
+        let other = EpochSummary { work: Some([9; 32]), ..built.clone() };
+        assert_eq!(audit(&other, &ctx).map(|_| ()), Err(SummaryError::Work));
+        // The spelling from before work sets cannot be used to dodge the check...
+        let none = EpochSummary { work: None, ..built.clone() };
+        assert_eq!(audit(&none, &ctx).map(|_| ()), Err(SummaryError::Work));
+        assert!(audit(&none, &before).is_ok(), "though it is that epoch's summary otherwise");
+        // ...and a summary of an epoch with no recorded work set cannot claim one.
+        assert_eq!(audit(&built, &before).map(|_| ()), Err(SummaryError::Work));
+    }
+}
+
+#[test]
+fn idle_counts_read_back_from_storage_settle_as_the_ones_kept_in_memory() {
+    // A signer that restarts settles from the counts stored with the payout lines; one that
+    // never stopped from its last settlement. Both must give the same lines, write-offs included.
+    let (graph, rates) = (metagraph(&[1, 2, 3]), rate_cards());
+    let ctx = context(1, Yuma, pool_of(500_000_000), &graph, &rates);
+    let first = build_summary(&ctx, inputs()).unwrap();
+    let settled = settle_epoch(&first.summary, &first.standings, &credits(1, &[]), None).unwrap();
+    let kept = settled.idle_before().unwrap();
+    assert_eq!(kept.counts(), [(hotkey(1), 0), (hotkey(2), 0), (hotkey(3), 1)]);
+    let mut shuffled = kept.counts().to_vec();
+    shuffled.reverse();
+    let stored = IdleBefore::new(kept.epoch(), shuffled).unwrap();
+    assert_eq!(stored, kept, "the order counts are stored in does not matter");
+    let next_ctx = context(2, Yuma, pool_of(500_000_000), &graph, &rates);
+    let next = build_summary(&next_ctx, vec![miner(3, 77_000_000, 0)]).unwrap();
+    let paid = credits(2, &[]);
+    let settle = |idle: Option<&IdleBefore>| {
+        settle_epoch(&next.summary, &next.standings, &paid, idle).map(|s| s.lines[0].idle_epochs)
+    };
+    assert_eq!((settle(Some(&stored)), settle(Some(&kept))), (Ok(2), Ok(2)));
+    // A line stored before the counts were has none: the hotkey starts from zero, as if first.
+    let none = IdleBefore::new(epoch(1), vec![]).unwrap();
+    assert_eq!((settle(Some(&none)), settle(None)), (Ok(1), Ok(1)));
+    // Counts of this epoch or a later one are not the ones before it.
+    let late = IdleBefore::new(epoch(2), vec![(hotkey(3), 29)]).unwrap();
+    assert_eq!(settle(Some(&late)), Err(SettleError::Previous));
+    let twice = vec![(hotkey(1), 1), (hotkey(1), 2)];
+    assert_eq!(IdleBefore::new(epoch(1), twice), Err(IdleError::Duplicate));
+    let many = (0..=16_384).map(|n| (hotkey(n), 0)).collect();
+    assert_eq!(IdleBefore::new(epoch(1), many), Err(IdleError::TooMany));
+    // A settlement's lines are its holder's to change: one with two lines for a hotkey, which
+    // `settle_epoch` never makes, leaves no counts (which of 0 and 29 would the dust rule take?).
+    let mut forged = settled.clone();
+    let again = forged.lines[2];
+    forged.lines.push(SettledLine { idle_epochs: 29, ..again });
+    assert_eq!(forged.idle_before(), Err(IdleError::Duplicate));
+    forged.lines = vec![again; 16_385];
+    assert_eq!(forged.idle_before(), Err(IdleError::TooMany));
 }

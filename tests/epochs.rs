@@ -99,9 +99,9 @@ impl World {
         // Read at the end of the pay epoch, the one after the work (C4).
         let paid_at = epoch(self.epoch_no + 1);
         let credited = Credited::new(paid_at, per_miner, AlphaRao::ZERO).unwrap();
-        let earlier = self.last.as_ref();
+        let earlier = self.last.as_ref().map(|last| last.idle_before().unwrap());
         let settlement =
-            settle_epoch(&built.summary, &built.standings, &credited, earlier).unwrap();
+            settle_epoch(&built.summary, &built.standings, &credited, earlier.as_ref()).unwrap();
         let mut paid = BTreeMap::new();
         for (line, settled) in built.summary.miners.iter().zip(&settlement.lines) {
             self.earned += u128::from(line.owed.units().get());

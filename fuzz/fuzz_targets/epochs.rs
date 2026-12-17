@@ -21,7 +21,7 @@ use sn46_payout::carry::top_up;
 use sn46_payout::chain::realised;
 use sn46_payout::row::pool_value;
 use sn46_payout::summary::{
-    Context, LinkError, LinkInputs, Metagraph, MinerInput, Payee, Settlement, Standing,
+    Context, IdleBefore, LinkError, LinkInputs, Metagraph, MinerInput, Payee, Settlement, Standing,
     SummaryError, audit, audit_link, build_summary, settle_epoch,
 };
 use sn46_types::epoch::{AlphaRao, ConsensusMode, Credited, Pool, PoolInputs, TopUp, Watermarks};
@@ -190,6 +190,8 @@ fn run_epoch(
         pay_epoch: epoch(round + 1),
         // Round r covers ledger rows (10 r, 10 r + 10]: each starts where the last ended.
         watermarks: Watermarks::new(round * 10, round * 10 + 10).unwrap(),
+        // The first two rounds as before work sets were recorded, the rest with one.
+        work: (round > 1).then_some([round as u8; 32]),
         top_ups: &books.top_ups,
         mode,
         previous: [round as u8; 32],
@@ -248,14 +250,20 @@ fn run_epoch(
         per_miner.into_iter().map(|(h, rao)| (h, AlphaRao::new(rao))).collect();
     // Read at the end of the pay epoch (C4); the claim epoch's own label is refused.
     let wrong = Credited::new(epoch(round), per_miner.clone(), AlphaRao::ZERO).unwrap();
+    let idle = books.last.as_ref().map(|last| last.idle_before().expect("a line per hotkey"));
     assert_eq!(
-        settle_epoch(&built.summary, &built.standings, &wrong, books.last.as_ref()),
+        settle_epoch(&built.summary, &built.standings, &wrong, idle.as_ref()),
         Err(sn46_payout::summary::SettleError::Epoch)
     );
+    // Read back from storage in any order, the counts are the ones kept in memory.
+    if let Some(kept) = &idle {
+        let stored: Vec<_> = kept.counts().iter().rev().copied().collect();
+        assert_eq!(IdleBefore::new(kept.epoch(), stored).as_ref(), Ok(kept));
+    }
     let credited = Credited::new(epoch(round + 1), per_miner, AlphaRao::ZERO).unwrap();
     let earlier = books.last.as_ref();
-    let settlement =
-        settle_epoch(&built.summary, &built.standings, &credited, earlier).expect("settles");
+    let settlement = settle_epoch(&built.summary, &built.standings, &credited, idle.as_ref())
+        .expect("settles");
     check_write_offs(&built, &settlement, earlier, pool_value(&pool));
     let pool_units = pool_value(&pool);
     let payable_total: u128 = built

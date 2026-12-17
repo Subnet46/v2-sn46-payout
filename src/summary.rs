@@ -116,6 +116,11 @@ pub struct Context<'a> {
     pub mode: ConsensusMode,
     /// The ledger rows the epoch covers, as recorded at close.
     pub watermarks: Watermarks,
+    /// SHA-256 of the work set recorded for `watermarks`, which the builder and the auditor each
+    /// read and hashed themselves: the summary must carry exactly it. `None` for an epoch closed
+    /// before work sets were recorded (ADR 0026): its summary has no work hash and must not grow
+    /// one, or its signed bytes would change.
+    pub work: Option<[u8; 32]>,
     /// Cash paid against carried balances since the previous epoch; empty while top-ups are off.
     pub top_ups: &'a [TopUp],
     /// Digest of the previous summary's signed bytes; all zero for the first.
@@ -162,6 +167,8 @@ pub enum SummaryError {
     PayEpoch,
     #[error("not the watermarks the ledger recorded")]
     Watermarks,
+    #[error("not the work set recorded for these watermarks")]
+    Work,
     #[error("not the burn UID")]
     BurnUid,
     #[error("the burn UID is not held by the owner's coldkey")]
@@ -246,6 +253,7 @@ pub fn build_summary(
         mode: context.mode,
         previous: context.previous,
         watermarks: context.watermarks,
+        work: context.work,
         pool: context.pool,
         burn_uid: context.burn_uid,
         burn_weight: 0,
@@ -447,6 +455,11 @@ fn check_header(summary: &EpochSummary, context: &Context<'_>) -> Result<(), Sum
     if summary.watermarks != context.watermarks {
         return Err(SummaryError::Watermarks);
     }
+    // Both ways: a summary over other work, one that names no work where a set is recorded, and
+    // one that names work where none was.
+    if summary.work != context.work {
+        return Err(SummaryError::Work);
+    }
     if summary.burn_uid != context.burn_uid {
         return Err(SummaryError::BurnUid);
     }
@@ -625,6 +638,54 @@ impl SettledLine {
     }
 }
 
+/// The idle counts the settled epoch before this one left (P2): how many epochs in a row each
+/// hotkey was owed nothing. They are stored with the payout lines, so a signer that restarts
+/// settles as one that never stopped. A hotkey with no count starts from zero: one the epoch had
+/// no line for, and one whose line was stored before the counts were.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdleBefore {
+    epoch: EpochId,
+    /// Ascending by hotkey, one per hotkey.
+    counts: Vec<(Hotkey, u32)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum IdleError {
+    #[error("more idle counts than a summary has lines")]
+    TooMany,
+    #[error("a hotkey has two idle counts")]
+    Duplicate,
+}
+
+impl IdleBefore {
+    /// The counts stored for the settled `epoch`, in any order.
+    pub fn new(epoch: EpochId, mut counts: Vec<(Hotkey, u32)>) -> Result<Self, IdleError> {
+        if counts.len() > SUMMARY_LINES_MAX {
+            return Err(IdleError::TooMany);
+        }
+        counts.sort_unstable_by_key(|(hotkey, _)| *hotkey);
+        if !counts.is_sorted_by(|a, b| a.0 < b.0) {
+            return Err(IdleError::Duplicate);
+        }
+        debug_assert!(counts.len() <= SUMMARY_LINES_MAX);
+        Ok(Self { epoch, counts })
+    }
+    /// The epoch whose settlement left these counts.
+    pub const fn epoch(&self) -> EpochId {
+        self.epoch
+    }
+    /// Ascending by hotkey: what is stored with the payout lines.
+    pub fn counts(&self) -> &[(Hotkey, u32)] {
+        &self.counts
+    }
+    /// A hotkey's count: zero when it has none.
+    fn of(&self, hotkey: &Hotkey) -> u32 {
+        debug_assert!(self.counts.is_sorted_by(|a, b| a.0 < b.0), "search needs order");
+        let at = self.counts.binary_search_by_key(hotkey, |(known, _)| *known);
+        at.ok().and_then(|at| self.counts.get(at)).map_or(0, |(_, idle)| *idle)
+    }
+}
+
 /// Every line of one summary settled against what the chain credited.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settlement {
@@ -657,7 +718,7 @@ pub enum SettleError {
     DuplicateHotkey,
     #[error("line {line}: claim is not balance plus owed: the summary was never audited")]
     Claim { line: usize },
-    #[error("the previous settlement is not for an earlier epoch")]
+    #[error("the idle counts are not those of an earlier epoch")]
     Previous,
     #[error(transparent)]
     Carry(#[from] CarryError),
@@ -692,10 +753,20 @@ impl Settlement {
         let line = self.lines.iter().find(|line| line.hotkey == *hotkey);
         line.map_or(Owed::ZERO, SettledLine::carried_forward)
     }
-    /// The idle count a hotkey leaves this epoch with: zero when it has no line.
-    fn idle_of(&self, hotkey: &Hotkey) -> u32 {
-        let line = self.lines.iter().find(|line| line.hotkey == *hotkey);
-        line.map_or(0, |line| line.idle_epochs)
+    /// The idle counts this settlement leaves, for the next epoch's dust rule. A settlement's
+    /// lines are open to its holder, so the counts are checked as any others are: one that
+    /// `settle_epoch` did not make, with two lines for a hotkey, is refused here and never
+    /// reaches the dust rule (Codex review).
+    pub fn idle_before(&self) -> Result<IdleBefore, IdleError> {
+        // Before the copy: a settlement beyond the limit is refused, not copied and then refused.
+        if self.lines.len() > SUMMARY_LINES_MAX {
+            return Err(IdleError::TooMany);
+        }
+        let counts = self.lines.iter().map(|line| (line.hotkey, line.idle_epochs)).collect();
+        let idle = IdleBefore::new(self.epoch, counts);
+        debug_assert!(idle != Err(IdleError::TooMany), "checked before the copy");
+        debug_assert!(idle.as_ref().map_or(true, |idle| idle.counts.len() == self.lines.len()));
+        idle
     }
     pub fn debug_check(&self, summary: &EpochSummary) {
         debug_assert_eq!(self.epoch, summary.claim_epoch);
@@ -716,12 +787,13 @@ impl Settlement {
 /// `build_summary`) returned for this summary, and must be the ones its lines carry: who is
 /// entitled is never the caller's to change (overnight review V3). The credits are those read at
 /// the end of the summary's pay epoch, and settle its claim epoch (C4): work of epoch N is paid by
-/// the row submitted in N+1, at N+1's end.
+/// the row submitted in N+1, at N+1's end. `previous` are the idle counts the settled epoch
+/// before this one left, `None` for the first.
 pub fn settle_epoch(
     summary: &EpochSummary,
     standings: &[Standing],
     credited: &Credited,
-    previous: Option<&Settlement>,
+    previous: Option<&IdleBefore>,
 ) -> Result<Settlement, SettleError> {
     if credited.epoch() != summary.pay_epoch {
         return Err(SettleError::Epoch);
@@ -734,7 +806,7 @@ pub fn settle_epoch(
     if has_duplicate_hotkeys(summary) {
         return Err(SettleError::DuplicateHotkey);
     }
-    // The idle counts come from the settlement before this one (P2).
+    // The idle counts come from the settled epoch before this one (P2).
     if previous.is_some_and(|earlier| !summary.claim_epoch.follows(&earlier.epoch)) {
         return Err(SettleError::Previous);
     }
@@ -746,7 +818,7 @@ pub fn settle_epoch(
         let found = credits.binary_search_by_key(&line.hotkey, |(hotkey, _)| *hotkey);
         let alpha_rao = found.ok().and_then(|at| credits.get(at)).map_or(0, |(_, rao)| *rao);
         matched = matched.saturating_add(alpha_rao);
-        let idle_before = previous.map_or(0, |earlier| earlier.idle_of(&line.hotkey));
+        let idle_before = previous.map_or(0, |earlier| earlier.of(&line.hotkey));
         lines.push(settle_line(index, line, *standing, (alpha_rao, idle_before), &terms)?);
     }
     let all = credits.iter().fold(0u64, |sum, (_, rao)| sum.saturating_add(*rao));
